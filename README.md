@@ -39,7 +39,7 @@ This runs [`basic/stack.asm`](basic/stack.asm) and writes `basic/stack.bin`.
 ```bash
 (
   cd build
-  ./bin/basic_02_compiler ../basic_02/stack.asm &&
+  ./bin/basic_02_compiler ../basic_02/basic_03.asm &&
   ./bin/basic_02_runtime basic_02.bin
 )
 ```

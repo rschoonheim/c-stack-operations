@@ -73,12 +73,12 @@ static bool assemble(char *source, Ast *ast)
             if (word[len - 1] == ':') {
                 word[len - 1] = '\0';
                 if (!identifier(word)) {
-                    fprintf(stderr, "stack.asm: invalid label '%s'\n", word);
+                    fprintf(stderr, "basic_03.asm: invalid label '%s'\n", word);
                     goto done;
                 }
                 if (!pass) {
                     if (lookup(labels, word)) {
-                        fprintf(stderr, "stack.asm: duplicate label '%s'\n", word);
+                        fprintf(stderr, "basic_03.asm: duplicate label '%s'\n", word);
                         goto done;
                     }
                     Label *entry = malloc(sizeof *entry);
@@ -97,13 +97,13 @@ static bool assemble(char *source, Ast *ast)
             if (strcmp(word, "push") == 0) {
                 char *arg = strtok(nullptr, ws);
                 if (!arg || arg[strspn(arg, "0123456789")]) {
-                    fprintf(stderr, "stack.asm: expected a number after 'push'\n");
+                    fprintf(stderr, "basic_03.asm: expected a number after 'push'\n");
                     goto done;
                 }
                 errno = 0;
                 unsigned long value = strtoul(arg, nullptr, 10);
                 if (errno == ERANGE || value > UINT32_MAX) {
-                    fprintf(stderr, "stack.asm: operand '%s' exceeds 32 bits\n", arg);
+                    fprintf(stderr, "basic_03.asm: operand '%s' exceeds 32 bits\n", arg);
                     goto done;
                 }
                 inst.instruction = INSTRUCTION_PUSH;
@@ -111,14 +111,14 @@ static bool assemble(char *source, Ast *ast)
             } else if (strcmp(word, "call") == 0) {
                 char *arg = strtok(nullptr, ws);
                 if (!arg || !identifier(arg)) {
-                    fprintf(stderr, "stack.asm: expected a label after 'call'\n");
+                    fprintf(stderr, "basic_03.asm: expected a label after 'call'\n");
                     goto done;
                 }
                 inst.instruction = INSTRUCTION_CALL;
                 if (pass) {
                     Label *target = lookup(labels, arg);
                     if (!target || target->address >= ast->instruction_count || target->address > UINT32_MAX) {
-                        fprintf(stderr, "stack.asm: invalid call target '%s'\n", arg);
+                        fprintf(stderr, "basic_03.asm: invalid call target '%s'\n", arg);
                         goto done;
                     }
                     operand = (uint32_t)target->address;
@@ -132,7 +132,7 @@ static bool assemble(char *source, Ast *ast)
             } else if (strcmp(word, "halt") == 0) {
                 inst.instruction = INSTRUCTION_HALT;
             } else {
-                fprintf(stderr, "stack.asm: unknown instruction '%s'\n", word);
+                fprintf(stderr, "basic_03.asm: unknown instruction '%s'\n", word);
                 goto done;
             }
             if (pass) {
@@ -164,11 +164,11 @@ done:
 
 int main(void)
 {
-    // Open the stack.asm file for reading
+    // Open the basic_03.asm file for reading
     //
-    FILE *stack_asm = fopen("stack.asm", "r");
+    FILE *stack_asm = fopen("basic_03.asm", "r");
     if (stack_asm == nullptr) {
-        perror("Failed to open stack.asm");
+        perror("Failed to open basic_03.asm");
         return 1;
     }
 
