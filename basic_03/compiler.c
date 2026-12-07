@@ -762,15 +762,6 @@ int main(int argc, char* argv[])
 
     assemble_program(tokens, segment_headers, program, program_size);
 
-
-    // Place the segment sources into the program structure at their respective offsets
-    //
-    for (size_t i = 0; i < segment_headers->count; ++i)
-    {
-        const segment_header_t* seg = &segment_headers->headers[i];
-        memcpy(program + seg->offset, seg->source, seg->size);
-    }
-
     // Print hex on the left and decoded instructions or data on the right.
     //
     for (size_t i = 0; i < segment_headers->count; ++i)
