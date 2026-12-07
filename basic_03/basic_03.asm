@@ -1,6 +1,6 @@
 segment .rodata
     var1 db 123, 0
-    var2 db 456, 0
+    var2 db 254, 0
     var3 db 42, 0
     var4 db 7, 0
     var5 db 99, 0
@@ -14,7 +14,7 @@ segment .text
     push var1
     push var2
     pop
-    print ; 456
+    print ; 254
     pop
     print ; 123
 
