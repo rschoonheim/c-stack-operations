@@ -1,83 +1,79 @@
 # C Stack Operations
 
-A small assembler and stack machine written in C23. Each run reads [stack.asm](stack.asm), writes the assembled instructions to `stack.bin`, then reopens that binary and executes it.
+Two C23 implementations of the same stack machine. `basic` assembles and runs a program in one process. `basic_02` separates compilation from execution, so its runtime can run an existing binary without reading the assembly source.
 
-## Build and run
+## Projects
 
-From the repository root, use CMake 4.4 or later and a C23 compiler:
+| Directory | CMake target | Purpose |
+| --- | --- | --- |
+| [`basic/`](basic/) | `basic` | [`main.c`](basic/main.c) reads `stack.asm`, writes `stack.bin`, then reopens and executes it. |
+| [`basic_02/`](basic_02/) | `basic_02_compiler` | [`compiler.c`](basic_02/compiler.c) takes an assembly source path, resolves labels, and writes `basic_02.bin` in the current working directory. |
+| [`basic_02/`](basic_02/) | `basic_02_runtime` | [`runtime.c`](basic_02/runtime.c) executes bytecode directly from a byte buffer. It accepts a binary path and defaults to `basic_02.bin`. |
 
-```sh
-cmake -S . -B build
+Each directory has its own `stack.asm` sample. The top-level [`CMakeLists.txt`](CMakeLists.txt) builds all three executables.
+
+## Build
+
+From the repository root, with CMake 4.4 or later and a C23 compiler:
+
+```bash
+mkdir -p build/basic build/basic_02
+cmake -S . -B build -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/build/bin"
 cmake --build build
-./build/c_stack_operations
 ```
 
-The executable looks for `stack.asm` and writes `stack.bin` in the **current working directory**. To try a different program, edit `stack.asm` and rerun the executable; there is no need to rebuild.
+The separate `build/bin/` directory matters: CMake copies the first sample to `build/basic/stack.asm`, so `build/basic` must be a directory, not the path of the `basic` executable.
 
-## Instructions
+## Run
+
+**All-in-one (`basic`):** Run from the directory containing `stack.asm`. The executable uses the current working directory for both input and output.
+
+```bash
+(cd basic && ../build/bin/basic)
+```
+
+This runs [`basic/stack.asm`](basic/stack.asm) and writes `basic/stack.bin`.
+
+**Separate compiler and runtime (`basic_02`):** Compile the source, then execute the resulting binary. These commands keep the generated binary in `build/`:
+
+```bash
+(
+  cd build
+  ./bin/basic_02_compiler ../basic_02/stack.asm &&
+  ./bin/basic_02_runtime basic_02.bin
+)
+```
+
+After editing [`basic_02/stack.asm`](basic_02/stack.asm), rerun the compiler and runtime; no C rebuild is needed. To rerun unchanged bytecode, only the runtime is needed.
+
+## Instruction set
 
 | Instruction | Behavior |
 | --- | --- |
-| `push N` | Push an unsigned decimal integer from `0` to `4294967295` onto the stack. |
-| `pop` | Remove the top value and remember it for `print`. Popping an empty stack is an error. |
-| `print` | Print the last value removed by `pop`, followed by a newline. It does not change the stack. Printing before the first `pop` is an error. |
-| `call name` | Save the address of the next instruction and jump to `name` with an empty stack page and no remembered value. Calls can nest. |
-| `ret` | Discard the current page and resume immediately after the caller's `call`, restoring its stack and remembered value. Returning without a caller is an error. |
-| `halt` | Stop the entire program, even inside a call. |
+| `push N` | Push an unsigned decimal integer from `0` to `4294967295`. |
+| `pop` | Remove the top value and remember it in the current call frame. An empty stack is an error. |
+| `print` | Print the frame’s last popped value followed by a newline. Printing before a `pop` in that frame is an error. |
+| `call name` | Jump to a label with a fresh stack and no remembered value. Calls can nest. |
+| `ret` | Discard the current frame and resume after the caller’s `call`, preserving the caller’s stack and remembered value. Returning without a caller is an error. |
+| `halt` | Stop the whole program, including from inside a call. |
 
-Instructions are lowercase. Whitespace separates tokens, and `;` starts a comment that runs to the end of the line.
+Write instructions in lowercase, one per line. `;` starts a comment that extends to the end of the line. A label such as `outer:` names the next instruction without emitting one; calls can refer to labels defined earlier or later. Labels do not stop execution, so put `halt` before routines that follow the main program.
 
-## Labels and calls
+## `basic_02` bytecode
 
-`name:` names the next instruction without emitting one. Names are case-sensitive: start with an ASCII letter or `_`, then use letters, digits, or `_`. A `call` can refer to a label defined earlier or later. Duplicate labels and calls to undefined labels or labels with no instruction after them are assembly errors.
+Each instruction occupies 8 bytes: a 32-bit little-endian opcode followed by a 32-bit little-endian operand. For `push`, the operand is the value; for `call`, it is a zero-based **instruction index**, not a byte offset. Other instructions use a zero operand. Labels and comments emit no bytes.
 
-Execution starts at the first instruction and runs through labels. Put `halt` before routines placed after the main code to avoid falling into them. Reaching the end of the file is allowed in the main program but is an error with an outstanding call.
+## Sample output
 
-```asm
-push 42
-call outer
-pop
-print        ; 42: the caller's stack was preserved
-halt
-
-outer:
-	push 7
-	pop
-	call inner
-	print    ; 7: the caller's remembered value was preserved
-	ret
-
-inner:
-	push 99
-	pop
-	print    ; 99
-	push 1   ; discarded by ret
-	ret
-```
-
-This prints `99`, `7`, then `42` on separate lines.
-
-## Example
-
-The included `stack.asm` demonstrates last-in, first-out order:
-
-```asm
-push 123
-pop
-print
-
-push 123
-push 456
-pop
-print ; 456
-pop
-print ; 123
-```
-
-Output:
+Both included samples print:
 
 ```text
 123
 456
 123
+99
+7
+42
 ```
+
+The last three lines demonstrate nested calls: the inner routine prints `99`, its caller retains the remembered value `7`, and the main program still has `42` on its stack.
