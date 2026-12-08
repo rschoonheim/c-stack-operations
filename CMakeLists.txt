@@ -34,3 +34,11 @@ add_custom_command(
         ${CMAKE_SOURCE_DIR}/basic_03/basic_03.asm
         ${CMAKE_BINARY_DIR}/basic_03/basic_03.asm
 )
+
+add_executable(basic_03_runtime basic_03/runtime.c)
+add_custom_command(
+    TARGET basic_03_runtime POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_SOURCE_DIR}/basic_03/basic_03.asm
+        ${CMAKE_BINARY_DIR}/basic_03/basic_03.asm
+)
