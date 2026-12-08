@@ -1,687 +1,546 @@
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct segment_header
-{
-    const char* source;
-    const char* name;
-    size_t offset;
-    size_t size;
-} segment_header_t;
-
-typedef struct segment_headers
-{
-    segment_header_t* headers;
-    size_t count;
-} segment_headers_t;
+enum { IMAGE_SIZE = 1028, INSTRUCTION_SIZE = 8 };
 
 typedef enum
 {
-    TOK_SEGMENT, // The name in "segment .rodata" or "segment .text"
-    TOK_IDENTIFIER, // Mnemonic, directive, variable name, or label name
-    TOK_INTEGER, // Unsigned decimal literal
-    TOK_COMMA,
-    TOK_COLON,
-    TOK_EOF
-} TokenKind_t;
+    SEG_HEADERS,
+    SEG_RODATA,
+    SEG_TEXT,
+    SEG_COUNT
+} SegmentKind;
 
-typedef struct Token
+typedef enum
 {
-    TokenKind_t kind;
-    const char* text; // Source slice, not necessarily null-terminated
-    size_t length;
-    size_t line; // 1-based
-    size_t segment; // Index of owning TOK_SEGMENT; SIZE_MAX for EOF
-} Token_t;
+    OP_PUSH, OP_POP, OP_PRINT, OP_CALL, OP_RET, OP_HALT, OP_COUNT
+} Opcode;
+
+static const char* const segment_names[SEG_COUNT] = {
+    ".headers", ".rodata", ".text"
+};
+
+static const char* const opcode_names[OP_COUNT] = {
+    "push", "pop", "print", "call", "ret", "halt"
+};
 
 typedef struct
 {
-    const Token_t* name;
-    size_t address; // Byte offset in program
-    size_t segment_end; // An end-of-segment label is not a valid target
-    int is_code;
-} AsmSymbol;
+    const char* text;
+    size_t length;
+    size_t line;
+} Token;
 
-enum { ASM_PUSH, ASM_POP, ASM_PRINT, ASM_CALL, ASM_RET, ASM_HALT };
-
-/**
- * @brief   Detects overlapping segments in segment_headers_t
- *          structure. Crashes the program if overlapping segments
- *          are found.
- *
- * @param   {segment_headers_t} headers - The segment headers to check for overlaps.
- *
- * @return  {void}
- */
-static void segments_detect_overlaps(const segment_headers_t* headers)
+typedef struct
 {
-    for (size_t i = 0; i < headers->count; ++i)
+    const char* p;
+    const char* end;
+    size_t line;
+} Cursor;
+
+typedef struct
+{
+    size_t offset;
+    size_t size;
+    int present;
+} Segment;
+
+typedef struct Symbol
+{
+    Token name;
+    SegmentKind segment;
+    size_t address;
+    struct Symbol* next;
+} Symbol;
+
+typedef struct
+{
+    Opcode op;
+    Token operand;
+    size_t address;
+} Instruction;
+
+typedef struct
+{
+    unsigned char bytes[IMAGE_SIZE];
+    size_t used;
+
+    Segment segments[SEG_COUNT];
+    SegmentKind order[SEG_COUNT];
+    size_t segment_count;
+
+    Token entry;
+    Symbol* symbols;
+
+    // Every instruction occupies eight bytes in the fixed-size image.
+    Instruction instructions[IMAGE_SIZE / INSTRUCTION_SIZE];
+    size_t instruction_count;
+} Program;
+
+static void error_at(Token t, const char* message)
+{
+    fprintf(stderr, "Line %zu: %s", t.line, message);
+    if (t.length)
     {
-        const segment_header_t* seg1 = &headers->headers[i];
-        size_t seg1_start = seg1->offset;
-        size_t seg1_end = seg1->offset + seg1->size;
-
-        for (size_t j = i + 1; j < headers->count; ++j)
-        {
-            const segment_header_t* seg2 = &headers->headers[j];
-            size_t seg2_start = seg2->offset;
-            size_t seg2_end = seg2->offset + seg2->size;
-
-            if ((seg1_start < seg2_end) && (seg2_start < seg1_end))
-            {
-                fprintf(stderr, "Error: Overlapping segments detected:\n");
-                fprintf(stderr, "Segment '%s' (offset: %zu, size: %zu)\n",
-                        seg1->name, seg1->offset, seg1->size);
-                fprintf(stderr, "Segment '%s' (offset: %zu, size: %zu)\n",
-                        seg2->name, seg2->offset, seg2->size);
-                exit(EXIT_FAILURE);
-            }
-        }
+        fputs(" near '", stderr);
+        fwrite(t.text, 1, t.length, stderr);
+        fputc('\'', stderr);
     }
-}
-
-/**
- * @brief   Reads the contents of a file into a buffer.
- *
- * @param   {const char*} filename - The name of the file to read.
- *
- * @return  {char*} - A pointer to the buffer containing the file contents.
- */
-static char* read_file(const char* filename)
-{
-    FILE* file = fopen(filename, "rb");
-    if (!file)
-    {
-        perror(filename);
-        exit(EXIT_FAILURE);
-    }
-
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    char* buffer = malloc(size + 1);
-    if (!buffer)
-    {
-        perror("Allocating buffer");
-        fclose(file);
-        exit(EXIT_FAILURE);
-    }
-
-    fread(buffer, 1, size, file);
-    buffer[size] = '\0'; // Null-terminate the buffer
-    fclose(file);
-
-    return buffer;
-}
-
-static int identifier_start(char c)
-{
-    return c == '_' || isalpha((unsigned char)c);
-}
-
-static int identifier_part(char c)
-{
-    return identifier_start(c) || isdigit((unsigned char)c);
-}
-
-static Token_t* tokenize(const char* source)
-{
-    Token_t* tokens = NULL;
-    size_t count = 0, capacity = 0;
-    size_t segment = SIZE_MAX, line = 1;
-    int at_line_start = 1;
-    const char* p = source;
-
-    for (;;)
-    {
-        if (*p == '\r' || *p == '\n')
-        {
-            if (*p == '\r' && p[1] == '\n')
-                ++p;
-            ++p;
-            ++line;
-            at_line_start = 1;
-            continue;
-        }
-        if (*p == ' ' || *p == '\t')
-        {
-            ++p;
-            continue;
-        }
-        if (*p == ';')
-        {
-            p += strcspn(p, "\r\n");
-            continue;
-        }
-
-        Token_t token = {.text = p, .line = line, .segment = segment};
-
-        if (*p == '\0')
-        {
-            token.kind = TOK_EOF;
-            token.segment = SIZE_MAX;
-        }
-        else if (identifier_start(*p))
-        {
-            do
-            {
-                ++p;
-            }
-            while (identifier_part(*p));
-
-            token.kind = TOK_IDENTIFIER;
-            if (at_line_start && (size_t)(p - token.text) == 7 &&
-                memcmp(token.text, "segment", 7) == 0)
-            {
-                if (*p != ' ' && *p != '\t')
-                    goto bad_segment;
-                p += strspn(p, " \t");
-
-                token.text = p;
-                if (*p == '.')
-                    ++p;
-                if (!identifier_start(*p))
-                    goto bad_segment;
-                do
-                {
-                    ++p;
-                }
-                while (identifier_part(*p));
-
-                // Only whitespace or a comment may follow a segment name.
-                const char* tail = p + strspn(p, " \t");
-                if (*tail && *tail != ';' && *tail != '\r' && *tail != '\n')
-                    goto bad_segment;
-
-                token.kind = TOK_SEGMENT;
-                segment = count;
-                token.segment = segment;
-            }
-        }
-        else if (isdigit((unsigned char)*p))
-        {
-            token.kind = TOK_INTEGER;
-            do
-            {
-                ++p;
-            }
-            while (isdigit((unsigned char)*p));
-        }
-        else if (*p == ',' || *p == ':')
-        {
-            token.kind = (*p++ == ',') ? TOK_COMMA : TOK_COLON;
-        }
-        else
-        {
-            fprintf(stderr, "Line %zu: unexpected character '%c'\n", line, *p);
-            goto fail;
-        }
-
-        if (token.kind != TOK_EOF && segment == SIZE_MAX)
-        {
-            fprintf(stderr, "Line %zu: expected a segment declaration first\n", line);
-            goto fail;
-        }
-        token.length = (size_t)(p - token.text);
-
-        if (count == capacity)
-        {
-            if (capacity > SIZE_MAX / sizeof *tokens / 2)
-            {
-                fprintf(stderr, "Token array too large\n");
-                goto fail;
-            }
-            size_t next = capacity ? capacity * 2 : 32;
-            Token_t* grown = realloc(tokens, next * sizeof *tokens);
-            if (!grown)
-            {
-                perror("Allocating tokens");
-                goto fail;
-            }
-            tokens = grown;
-            capacity = next;
-        }
-
-        tokens[count++] = token;
-        if (token.kind == TOK_EOF)
-            return tokens;
-        at_line_start = 0;
-    }
-
-bad_segment:
-    fprintf(stderr, "Line %zu: expected 'segment <name>'\n", line);
-fail:
-    free(tokens);
-    return NULL;
-}
-
-static int token_is(const Token_t* t, const char* word)
-{
-    size_t n = strlen(word);
-    return t->kind == TOK_IDENTIFIER && t->length == n &&
-        memcmp(t->text, word, n) == 0;
-}
-
-/**
- * @brief   Extracts the segments from the source code and
- *          populates the segment_headers_t structure.
- *
- * @param   tokens - The list of tokens to extract segments from.
- * @param   headers - The segment_headers_t structure to populate.
- *
- * @return  void
- */
-static void extract_segments(const Token_t* tokens, segment_headers_t* headers)
-{
-    *headers = (segment_headers_t){0};
-
-    size_t count = 0;
-    for (const Token_t* t = tokens; t->kind != TOK_EOF; ++t)
-    {
-        if (t->kind == TOK_SEGMENT)
-            ++count;
-    }
-
-    if (count == 0)
-        return;
-
-    headers->headers = calloc(count, sizeof *headers->headers);
-    if (!headers->headers)
-    {
-        perror("Allocating segment headers");
-        exit(EXIT_FAILURE);
-    }
-
-    size_t offset = 0;
-    const Token_t* t = tokens;
-
-    while (t->kind != TOK_EOF)
-    {
-        const Token_t* declaration = t++;
-        if (declaration->kind != TOK_SEGMENT)
-        {
-            fprintf(stderr, "Line %zu: expected a segment declaration\n",
-                    declaration->line);
-            exit(EXIT_FAILURE);
-        }
-
-        char* name = malloc(declaration->length + 1);
-        if (!name)
-        {
-            perror("Allocating segment name");
-            exit(EXIT_FAILURE);
-        }
-        memcpy(name, declaration->text, declaration->length);
-        name[declaration->length] = '\0';
-
-        segment_header_t* seg = &headers->headers[headers->count++];
-        seg->name = name;
-        seg->offset = offset;
-
-        // Start after the declaration line, not at the first body token.
-        // This preserves indentation, blank lines, and leading comments.
-        const char* body_start = declaration->text + declaration->length;
-        body_start += strcspn(body_start, "\r\n");
-        if (*body_start == '\r')
-            ++body_start;
-        if (*body_start == '\n')
-            ++body_start;
-
-        while (t->kind != TOK_SEGMENT && t->kind != TOK_EOF)
-        {
-            const size_t line = t->line;
-            const Token_t* end = t + 1;
-            while (end->kind != TOK_SEGMENT && end->kind != TOK_EOF &&
-                end->line == line)
-                ++end;
-
-            const Token_t* p = t;
-            t = end; // Advance even when this line contains only labels.
-
-            while (end - p >= 2 && p->kind == TOK_IDENTIFIER &&
-                p[1].kind == TOK_COLON)
-                p += 2;
-
-            if (p == end)
-                continue;
-
-            // Both "var1 db 123, 0" and "db 123, 0" are valid.
-            if (end - p >= 2 && p->kind == TOK_IDENTIFIER &&
-                token_is(p + 1, "db"))
-                ++p;
-
-            size_t bytes = 0;
-            if (token_is(p, "db"))
-            {
-                ++p;
-                for (;;)
-                {
-                    if (p == end || p->kind != TOK_INTEGER)
-                    {
-                        fprintf(stderr, "Line %zu: expected a db initializer\n",
-                                line);
-                        exit(EXIT_FAILURE);
-                    }
-                    ++bytes;
-                    ++p;
-
-                    if (p == end)
-                        break;
-                    if (p->kind != TOK_COMMA)
-                    {
-                        fprintf(stderr, "Line %zu: expected ',' between values\n",
-                                line);
-                        exit(EXIT_FAILURE);
-                    }
-                    ++p;
-                }
-            }
-            else if (token_is(p, "push") || token_is(p, "pop") ||
-                token_is(p, "print") || token_is(p, "call") ||
-                token_is(p, "ret") || token_is(p, "halt"))
-            {
-                bytes = 8;
-            }
-            else
-            {
-                fprintf(stderr, "Line %zu: unknown statement '%.*s'\n",
-                        line, (int)p->length, p->text);
-                exit(EXIT_FAILURE);
-            }
-
-            if (bytes > SIZE_MAX - offset)
-            {
-                fprintf(stderr, "Line %zu: segment layout exceeds SIZE_MAX\n",
-                        line);
-                exit(EXIT_FAILURE);
-            }
-            offset += bytes;
-        }
-
-        seg->size = offset - seg->offset;
-
-        // At EOF, t->text points at '\0'. Otherwise it points at the
-        // next segment's name; back up to exclude its entire declaration.
-        const char* body_end = t->text;
-        if (t->kind == TOK_SEGMENT)
-        {
-            while (body_end > body_start &&
-                body_end[-1] != '\n' && body_end[-1] != '\r')
-                --body_end;
-        }
-
-        size_t length = (size_t)(body_end - body_start);
-        char* body = malloc(length + 1);
-        if (!body)
-        {
-            perror("Allocating segment source");
-            exit(EXIT_FAILURE);
-        }
-        memcpy(body, body_start, length);
-        body[length] = '\0';
-        seg->source = body;
-    }
-}
-
-/**
- * @brief   Detect duplicated segment names in segment_headers_t structure.
- *          Crashes the program if duplicates are found.
- *
- * @param   {segment_headers_t} headers - The segment headers to check for duplicates.
- *
- * @return  {void}
- */
-static void segments_detect_duplicates(const segment_headers_t* headers)
-{
-    char* seen_names[headers->count];
-    size_t seen_count = 0;
-    for (size_t i = 0; i < headers->count; ++i)
-    {
-        const char* name = headers->headers[i].name;
-        for (size_t j = 0; j < seen_count; ++j)
-        {
-            if (strcmp(name, seen_names[j]) == 0)
-            {
-                fprintf(stderr, "Error: Duplicate segment name detected: '%s'\n", name);
-                exit(EXIT_FAILURE);
-            }
-        }
-        seen_names[seen_count++] = (char*)name;
-    }
-}
-
-static void asm_error(const Token_t* t, const char* message)
-{
-    fprintf(stderr, "Line %zu: %s near '%.*s'\n",
-            t->line, message, (int)t->length, t->text);
+    fputc('\n', stderr);
     exit(EXIT_FAILURE);
 }
 
-static const AsmSymbol* find_symbol(const AsmSymbol* symbols, size_t count,
-                                    const Token_t* name)
+static char* read_file(const char* path)
 {
-    for (size_t i = 0; i < count; ++i)
+    FILE* fp = fopen(path, "rb");
+    if (!fp)
     {
-        const Token_t* s = symbols[i].name;
-        if (s->length == name->length &&
-            memcmp(s->text, name->text, name->length) == 0)
-            return &symbols[i];
+        perror(path);
+        exit(EXIT_FAILURE);
     }
-    return NULL;
+
+    if (fseek(fp, 0, SEEK_END) != 0)
+    {
+        perror(path);
+        exit(EXIT_FAILURE);
+    }
+
+    long length = ftell(fp);
+    if (length < 0 || (uintmax_t)length >= SIZE_MAX)
+    {
+        fprintf(stderr, "%s: cannot determine a usable file size\n", path);
+        exit(EXIT_FAILURE);
+    }
+
+    if (fseek(fp, 0, SEEK_SET) != 0)
+    {
+        perror(path);
+        exit(EXIT_FAILURE);
+    }
+
+    size_t size = (size_t)length;
+    char* source = malloc(size + 1);
+    if (!source)
+    {
+        perror("Allocating source");
+        exit(EXIT_FAILURE);
+    }
+
+    if (fread(source, 1, size, fp) != size)
+    {
+        fprintf(stderr, "%s: incomplete read\n", path);
+        exit(EXIT_FAILURE);
+    }
+    fclose(fp);
+
+    if (memchr(source, '\0', size))
+    {
+        fprintf(stderr, "%s: unexpected null byte in assembly source\n", path);
+        exit(EXIT_FAILURE);
+    }
+    source[size] = '\0';
+    return source;
 }
 
-static void define_symbol(AsmSymbol* symbols, size_t* count, const Token_t* name,
-                          size_t address, size_t segment_end, int is_code)
+static int word_is(Token t, const char* word)
 {
-    if (find_symbol(symbols, *count, name))
-        asm_error(name, "duplicate symbol");
-
-    symbols[(*count)++] = (AsmSymbol){name, address, segment_end, is_code};
+    size_t n = strlen(word);
+    return t.length == n && memcmp(t.text, word, n) == 0;
 }
 
-static uint32_t asm_number(const Token_t* t, uint32_t limit)
+static int is_name(Token t)
 {
-    if (t->kind != TOK_INTEGER)
-        asm_error(t, "expected an unsigned decimal integer");
+    if (!t.length)
+        return 0;
+
+    unsigned char c = (unsigned char)t.text[0];
+    if (c != '_' && !isalpha(c))
+        return 0;
+
+    for (size_t i = 1; i < t.length; ++i)
+    {
+        c = (unsigned char)t.text[i];
+        if (c != '_' && !isalnum(c))
+            return 0;
+    }
+    return 1;
+}
+
+// Read one token from the current line. A zero-length token means
+// end of line, including when the rest of the line is a comment.
+static Token next_token(Cursor* c)
+{
+    while (c->p < c->end && isspace((unsigned char)*c->p))
+        ++c->p;
+
+    const char* start = c->p;
+    if (start == c->end || *start == ';')
+        return (Token){start, 0, c->line};
+
+    if (*start == ',' || *start == ':')
+    {
+        ++c->p;
+    }
+    else
+    {
+        while (c->p < c->end &&
+            !isspace((unsigned char)*c->p) &&
+            *c->p != ',' && *c->p != ':' && *c->p != ';')
+            ++c->p;
+    }
+    return (Token){start, (size_t)(c->p - start), c->line};
+}
+
+static Token peek_token(Cursor c)
+{
+    return next_token(&c);
+}
+
+static void expect_end(Cursor* c)
+{
+    Token extra = next_token(c);
+    if (extra.length)
+        error_at(extra, "unexpected token at end of statement");
+}
+
+static uint32_t number(Token t, uint32_t limit)
+{
+    unsigned base = 10;
+    size_t i = 0;
+
+    if (t.length >= 2 && t.text[0] == '0' &&
+        (t.text[1] == 'x' || t.text[1] == 'X'))
+    {
+        base = 16;
+        i = 2;
+    }
+    if (i == t.length)
+        error_at(t, "expected an unsigned integer");
 
     uint32_t value = 0;
-    for (size_t i = 0; i < t->length; ++i)
+    for (; i < t.length; ++i)
     {
-        uint32_t digit = (uint32_t)(t->text[i] - '0');
-        if (value > limit / 10 ||
-            (value == limit / 10 && digit > limit % 10))
-            asm_error(t, "integer is out of range");
-        value = value * 10 + digit;
+        char c = t.text[i];
+        unsigned digit;
+        if (c >= '0' && c <= '9')
+            digit = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            digit = (unsigned)(c - 'a') + 10;
+        else if (c >= 'A' && c <= 'F')
+            digit = (unsigned)(c - 'A') + 10;
+        else
+        {
+            error_at(t, "invalid unsigned integer");
+            return 0;
+        }
+
+        if (digit >= base)
+            error_at(t, "invalid digit for integer base");
+        if (value > limit / base ||
+            (value == limit / base && digit > limit % base))
+            error_at(t, "integer is out of range");
+
+        value = value * base + digit;
     }
     return value;
 }
 
-static void asm_store_u32(unsigned char* dst, uint32_t value)
+static Symbol* find_symbol(const Program* p, Token name)
+{
+    for (Symbol* s = p->symbols; s; s = s->next)
+    {
+        if (s->name.length == name.length &&
+            memcmp(s->name.text, name.text, name.length) == 0)
+            return s;
+    }
+    return NULL;
+}
+
+static void define_symbol(Program* p, SegmentKind kind, Token name)
+{
+    if (!is_name(name))
+        error_at(name, "invalid symbol name");
+    if (find_symbol(p, name))
+        error_at(name, "duplicate symbol");
+
+    Symbol* s = malloc(sizeof *s);
+    if (!s)
+    {
+        perror("Allocating symbol");
+        exit(EXIT_FAILURE);
+    }
+    *s = (Symbol){name, kind, p->used, p->symbols};
+    p->symbols = s;
+}
+
+static size_t reserve_bytes(Program* p, SegmentKind kind, size_t n, Token at)
+{
+    if (n > sizeof p->bytes - p->used)
+        error_at(at, "program exceeds image capacity");
+
+    size_t address = p->used;
+    p->used += n;
+    p->segments[kind].size += n;
+    return address;
+}
+
+static void parse_line(Program* p, SegmentKind* current, Cursor c)
+{
+    Token head = next_token(&c);
+    if (!head.length)
+        return;
+
+    if (word_is(head, "segment"))
+    {
+        Token name = next_token(&c);
+        expect_end(&c);
+
+        size_t i = 0;
+        while (i < SEG_COUNT && !word_is(name, segment_names[i]))
+            ++i;
+        if (i == SEG_COUNT)
+            error_at(name, "unsupported segment");
+
+        SegmentKind kind = (SegmentKind)i;
+        if (p->segments[kind].present)
+            error_at(name, "duplicate segment");
+        if (kind == SEG_HEADERS && p->segment_count != 0)
+            error_at(name, ".headers must be the first segment");
+
+        p->segments[kind] = (Segment){.offset = p->used, .present = 1};
+        p->order[p->segment_count++] = kind;
+        *current = kind;
+        return;
+    }
+
+    if (*current == SEG_COUNT)
+        error_at(head, "expected a segment declaration first");
+
+    if (*current == SEG_HEADERS)
+    {
+        if (p->entry.length)
+            error_at(head, "duplicate program_entry");
+        if (!word_is(head, "program_entry") ||
+            !word_is(next_token(&c), "dw"))
+            error_at(head, "expected 'program_entry dw <offset>'");
+
+        Token initializer = next_token(&c);
+        if (!initializer.length)
+            error_at(head, "missing program_entry offset");
+        expect_end(&c);
+
+        p->entry = initializer;
+        reserve_bytes(p, SEG_HEADERS, 2, head);
+        return;
+    }
+
+    // Labels may be on their own line or before a statement.
+    while (word_is(peek_token(c), ":"))
+    {
+        define_symbol(p, *current, head);
+        next_token(&c); // ':'
+        head = next_token(&c);
+        if (!head.length)
+            return;
+    }
+
+    if (*current == SEG_RODATA)
+    {
+        // Accept "var db 123, 0", "var: db 123, 0", and "db 123, 0".
+        if (!word_is(head, "db"))
+        {
+            define_symbol(p, SEG_RODATA, head);
+            head = next_token(&c);
+        }
+        if (!word_is(head, "db"))
+            error_at(head, "expected db in .rodata");
+
+        for (;;)
+        {
+            Token value = next_token(&c);
+            uint32_t byte = number(value, UINT8_MAX);
+            size_t address = reserve_bytes(p, SEG_RODATA, 1, value);
+            p->bytes[address] = (unsigned char)byte;
+
+            Token separator = next_token(&c);
+            if (!separator.length)
+                return;
+            if (!word_is(separator, ","))
+                error_at(separator, "expected ',' between db initializers");
+        }
+    }
+
+    size_t op = 0;
+    while (op < OP_COUNT && !word_is(head, opcode_names[op]))
+        ++op;
+    if (op == OP_COUNT)
+        error_at(head, "unknown instruction");
+
+    Token operand = {0};
+    if (op == OP_PUSH || op == OP_CALL)
+    {
+        operand = next_token(&c);
+        if (!operand.length)
+            error_at(head, "missing operand");
+    }
+    expect_end(&c);
+
+    size_t address = reserve_bytes(p, SEG_TEXT, INSTRUCTION_SIZE, head);
+    p->instructions[p->instruction_count++] =
+        (Instruction){(Opcode)op, operand, address};
+}
+
+static void store_u32(unsigned char* dst, uint32_t value)
 {
     for (unsigned i = 0; i < 4; ++i)
         dst[i] = (unsigned char)(value >> (8 * i));
 }
 
-static void assemble_program(const Token_t* tokens,
-                             const segment_headers_t* headers,
-                             unsigned char* program, size_t capacity)
+static uint32_t load_u32(const unsigned char* src)
 {
-    static const char* const mnemonics[] = {
-        [ASM_PUSH] = "push", [ASM_POP] = "pop", [ASM_PRINT] = "print",
-        [ASM_CALL] = "call", [ASM_RET] = "ret", [ASM_HALT] = "halt"
-    };
-    const size_t opcode_count = sizeof mnemonics / sizeof mnemonics[0];
+    return (uint32_t)src[0]
+        | ((uint32_t)src[1] << 8)
+        | ((uint32_t)src[2] << 16)
+        | ((uint32_t)src[3] << 24);
+}
 
-    // Every symbol definition consumes at least one identifier token.
-    size_t max_symbols = 0;
-    for (const Token_t* t = tokens; t->kind != TOK_EOF; ++t)
-        if (t->kind == TOK_IDENTIFIER)
-            ++max_symbols;
+static void assemble(Program* p, const char* source)
+{
+    SegmentKind current = SEG_COUNT;
+    size_t line = 1;
 
-    AsmSymbol* symbols = calloc(max_symbols ? max_symbols : 1, sizeof *symbols);
-    if (!symbols)
+    // First pass: determine layout, emit data, record unresolved instructions.
+    // Blank lines are skipped without changing diagnostic line numbers.
+    while (*source)
     {
-        perror("Allocating symbol table");
-        exit(EXIT_FAILURE);
+        const char* end = source + strcspn(source, "\r\n");
+        parse_line(p, &current, (Cursor){source, end, line});
+        source = end;
+        if (*source == '\r')
+            ++source;
+        if (*source == '\n')
+            ++source;
+        ++line;
     }
-    size_t symbol_count = 0;
 
-    for (int pass = 0; pass < 2; ++pass)
+    const Segment* text = &p->segments[SEG_TEXT];
+    if (p->segments[SEG_HEADERS].present)
     {
-        const Token_t* t = tokens;
-
-        for (size_t i = 0; i < headers->count; ++i)
+        if (!p->entry.length)
         {
-            const segment_header_t* seg = &headers->headers[i];
-            const Token_t* declaration = t++;
-            int is_code = strcmp(seg->name, ".text") == 0;
-
-            if (!is_code && strcmp(seg->name, ".rodata") != 0)
-                asm_error(declaration, "unsupported segment");
-            if (seg->offset > capacity || seg->size > capacity - seg->offset)
-                asm_error(declaration, "segment exceeds program buffer");
-
-            size_t pos = seg->offset;
-            const size_t limit = pos + seg->size;
-
-            while (t->kind != TOK_SEGMENT && t->kind != TOK_EOF)
-            {
-                const Token_t* p = t++;
-                while (t->kind != TOK_SEGMENT && t->kind != TOK_EOF &&
-                    t->line == p->line)
-                    ++t;
-                const Token_t* end = t;
-
-                // Accept "outer:" on its own or "outer: push var4".
-                while (end - p >= 2 && p->kind == TOK_IDENTIFIER &&
-                    p[1].kind == TOK_COLON)
-                {
-                    if (pass == 0)
-                        define_symbol(symbols, &symbol_count, p, pos, limit, is_code);
-                    p += 2;
-                }
-                if (p == end)
-                    continue;
-
-                if (!is_code)
-                {
-                    // Accept "var1 db 123, 0", "var1: db 123", or "db 123".
-                    if (end - p >= 2 && p->kind == TOK_IDENTIFIER &&
-                        token_is(p + 1, "db"))
-                    {
-                        if (pass == 0)
-                            define_symbol(symbols, &symbol_count, p, pos, limit, 0);
-                        ++p;
-                    }
-                    if (!token_is(p, "db"))
-                        asm_error(p, "expected db in .rodata");
-
-                    const Token_t* directive = p++;
-                    for (;;)
-                    {
-                        if (p == end)
-                            asm_error(directive, "missing db initializer");
-                        if (pos == limit)
-                            asm_error(p, "data exceeds segment size");
-
-                        uint32_t value = asm_number(p++, UINT8_MAX);
-                        if (pass == 0)
-                            program[pos] = (unsigned char)value;
-                        ++pos;
-
-                        if (p == end)
-                            break;
-                        if (p->kind != TOK_COMMA)
-                            asm_error(p, "expected ',' between initializers");
-                        ++p;
-                    }
-                    continue;
-                }
-
-                const Token_t* instruction = p++;
-                size_t op = 0;
-                while (op < opcode_count && !token_is(instruction, mnemonics[op]))
-                    ++op;
-                if (op == opcode_count)
-                    asm_error(instruction, "unknown instruction");
-
-                size_t expected = (op == ASM_PUSH || op == ASM_CALL) ? 1 : 0;
-                if ((size_t)(end - p) != expected)
-                    asm_error(instruction, "wrong number of operands");
-                if (limit - pos < 8)
-                    asm_error(instruction, "instruction exceeds segment size");
-
-                if (pass == 1)
-                {
-                    uint32_t operand = 0;
-                    if (op == ASM_PUSH && p->kind == TOK_INTEGER)
-                    {
-                        operand = asm_number(p, UINT32_MAX);
-                    }
-                    else if (op == ASM_PUSH || op == ASM_CALL)
-                    {
-                        if (p->kind != TOK_IDENTIFIER)
-                            asm_error(p, "expected a symbol name");
-
-                        const AsmSymbol* s = find_symbol(symbols, symbol_count, p);
-                        if (!s)
-                            asm_error(p, "undefined symbol");
-                        if (s->address >= s->segment_end)
-                            asm_error(p, "symbol points past the segment");
-
-                        if (op == ASM_PUSH)
-                        {
-                            if (s->is_code)
-                                asm_error(p, "push expects a data symbol");
-                            operand = program[s->address];
-                        }
-                        else
-                        {
-                            if (!s->is_code)
-                                asm_error(p, "call expects a code label");
-                            // Calls use instruction indices relative to .text.
-                            size_t index = (s->address - seg->offset) / 8;
-                            if (index > UINT32_MAX)
-                                asm_error(p, "call target exceeds 32 bits");
-                            operand = (uint32_t)index;
-                        }
-                    }
-
-                    asm_store_u32(program + pos, (uint32_t)op);
-                    asm_store_u32(program + pos + 4, operand);
-                }
-                pos += 8;
-            }
-
-            if (pos != limit)
-                asm_error(declaration, "encoded size differs from segment layout");
+            fprintf(stderr, ".headers requires 'program_entry dw <offset>'\n");
+            exit(EXIT_FAILURE);
         }
+        uint32_t relative = number(p->entry, UINT16_MAX);
+        if (!text->present || relative >= text->size ||
+            relative % INSTRUCTION_SIZE != 0)
+            error_at(p->entry, "entry must point to an instruction in .text");
+
+        size_t absolute = text->offset + relative;
+        if (absolute > UINT16_MAX)
+            error_at(p->entry, "absolute entry offset exceeds 16 bits");
+
+        p->bytes[0] = (unsigned char)(absolute & 0xff);
+        p->bytes[1] = (unsigned char)(absolute >> 8);
     }
 
-    free(symbols);
+    // Second pass: all data values and label addresses are now available.
+    for (size_t i = 0; i < p->instruction_count; ++i)
+    {
+        const Instruction* inst = &p->instructions[i];
+        Token arg = inst->operand;
+        uint32_t value = 0;
+
+        if (inst->op == OP_PUSH && !is_name(arg))
+        {
+            value = number(arg, UINT32_MAX);
+        }
+        else if (inst->op == OP_PUSH || inst->op == OP_CALL)
+        {
+            Symbol* s = find_symbol(p, arg);
+            if (!s)
+                error_at(arg, "undefined symbol");
+
+            SegmentKind expected = inst->op == OP_CALL ? SEG_TEXT : SEG_RODATA;
+            if (s->segment != expected)
+                error_at(arg, inst->op == OP_CALL
+                                  ? "call expects a code label"
+                                  : "push expects a data symbol");
+
+            const Segment* seg = &p->segments[s->segment];
+            size_t relative = s->address - seg->offset;
+            if (relative >= seg->size)
+                error_at(arg, "symbol points past the end of its segment");
+
+            if (inst->op == OP_CALL)
+                value = (uint32_t)(relative / INSTRUCTION_SIZE);
+            else
+                value = p->bytes[s->address];
+        }
+
+        store_u32(p->bytes + inst->address, (uint32_t)inst->op);
+        store_u32(p->bytes + inst->address + 4, value);
+    }
 }
 
-static uint32_t asm_load_u32(const unsigned char* p)
+static void dump_program(const Program* p)
 {
-    return (uint32_t)p[0]
-        | (uint32_t)p[1] << 8
-        | (uint32_t)p[2] << 16
-        | (uint32_t)p[3] << 24;
+    for (size_t i = 0; i < p->segment_count; ++i)
+    {
+        SegmentKind kind = p->order[i];
+        const Segment* seg = &p->segments[kind];
+
+        printf("%s (offset=0x%04zX, size=%zu bytes)\n",
+               segment_names[kind], seg->offset, seg->size);
+
+        for (size_t j = 0; j < seg->size; j += INSTRUCTION_SIZE)
+        {
+            const unsigned char* row = p->bytes + seg->offset + j;
+            size_t n = seg->size - j;
+            if (n > INSTRUCTION_SIZE)
+                n = INSTRUCTION_SIZE;
+
+            printf("  %04zX:", seg->offset + j);
+            for (size_t k = 0; k < n; ++k)
+                printf(" %02X", (unsigned)row[k]);
+            for (size_t k = n; k < INSTRUCTION_SIZE; ++k)
+                fputs("   ", stdout);
+            fputs("  | ", stdout);
+
+            if (kind == SEG_HEADERS)
+            {
+                unsigned entry = (unsigned)row[0] | ((unsigned)row[1] << 8);
+                printf("program_entry dw 0x%04X", entry);
+            }
+            else if (kind == SEG_RODATA)
+            {
+                fputs("db ", stdout);
+                for (size_t k = 0; k < n; ++k)
+                    printf("%s%u", k ? ", " : "", (unsigned)row[k]);
+            }
+            else
+            {
+                uint32_t op = load_u32(row);
+                uint32_t arg = load_u32(row + 4);
+                if (op >= OP_COUNT)
+                    printf("<unknown opcode 0x%08" PRIX32 ">", op);
+                else if (op == OP_PUSH || op == OP_CALL)
+                    printf("%s %" PRIu32, opcode_names[op], arg);
+                else
+                    fputs(opcode_names[op], stdout);
+            }
+            putchar('\n');
+        }
+        if (i + 1 < p->segment_count)
+            putchar('\n');
+    }
 }
 
-/**
- * @brief   Main function of the compiler.
- *
- * @param   argc
- * @param   argv
- *
- * @return  int
- */
-int main(int argc, char* argv[])
+int main(int argc, char** argv)
 {
     if (argc != 2)
     {
@@ -689,145 +548,18 @@ int main(int argc, char* argv[])
         return EXIT_FAILURE;
     }
 
-    // Obtain the source code from the specified file.
-    //
     char* source = read_file(argv[1]);
+    Program program = {0};
 
-    // Remove empty lines from the source code.
-    //
-    const char* read = source;
-    char* write = source;
+    assemble(&program, source);
+    dump_program(&program);
 
-    while (*read)
+    while (program.symbols)
     {
-        const char* start = read;
-        const char* end = start + strcspn(start, "\r\n");
-
-        // Advance past the line ending (LF, CRLF, or CR), if present.
-        read = end;
-        if (*read == '\r')
-            ++read;
-        if (*read == '\n')
-            ++read;
-
-        const char* p = start;
-        while (p < end && isspace((unsigned char)*p))
-            ++p;
-
-        if (p != end)
-        {
-            size_t length = (size_t)(read - start);
-            memmove(write, start, length);
-            write += length;
-        }
+        Symbol* next = program.symbols->next;
+        free(program.symbols);
+        program.symbols = next;
     }
-
-    *write = '\0';
-
-    // Tokenize the source code into a list of tokens.
-    //
-    Token_t* tokens = tokenize(source);
-    if (!tokens)
-    {
-        free(source);
-        return EXIT_FAILURE;
-    }
-
-    // Create segment headers structure to hold segment information
-    // for the program.
-    //
-    segment_headers_t* segment_headers = malloc(sizeof(segment_headers_t));
-    segment_headers->headers = nullptr;
-    segment_headers->count = 0;
-
-    // Extract segments from the token list and populate
-    // the segment_headers structure.
-    //
-    extract_segments(tokens, segment_headers);
-
-    // Verify the validity of the segments by checking:
-    //  - for duplicate segment names
-    //  - for overlapping segments
-    //
-    segments_detect_duplicates(segment_headers);
-    segments_detect_overlaps(segment_headers);
-
-    const size_t program_size = 1028;
-    unsigned char* program = calloc(program_size, sizeof *program);
-    if (!program)
-    {
-        perror("Allocating program");
-        exit(EXIT_FAILURE);
-    }
-
-    assemble_program(tokens, segment_headers, program, program_size);
-
-    // Print hex on the left and decoded instructions or data on the right.
-    //
-    for (size_t i = 0; i < segment_headers->count; ++i)
-    {
-        const segment_header_t* seg = &segment_headers->headers[i];
-        int is_text = strcmp(seg->name, ".text") == 0;
-
-        printf("%s (offset=0x%04zX, size=%zu bytes)\n",
-               seg->name, seg->offset, seg->size);
-
-        for (size_t j = 0; j < seg->size; j += 8)
-        {
-            const unsigned char* row = program + seg->offset + j;
-            size_t n = seg->size - j;
-            if (n > 8)
-                n = 8;
-
-            printf("  %04zX:", seg->offset + j);
-            for (size_t k = 0; k < n; ++k)
-                printf(" %02X", (unsigned)row[k]);
-            for (size_t k = n; k < 8; ++k)
-                printf("   ");
-            printf("  | ");
-
-            if (!is_text)
-            {
-                printf("db ");
-                for (size_t k = 0; k < n; ++k)
-                    printf("%s%u", k ? ", " : "", (unsigned)row[k]);
-            }
-            else if (n != 8)
-            {
-                printf("<truncated instruction>");
-            }
-            else
-            {
-                uint32_t op = asm_load_u32(row);
-                unsigned long arg = asm_load_u32(row + 4);
-
-                switch (op)
-                {
-                case ASM_PUSH: printf("push %lu", arg);
-                    break;
-                case ASM_POP: printf("pop");
-                    break;
-                case ASM_PRINT: printf("print");
-                    break;
-                case ASM_CALL: printf("call %lu", arg);
-                    break;
-                case ASM_RET: printf("ret");
-                    break;
-                case ASM_HALT: printf("halt");
-                    break;
-                default: printf("<unknown opcode 0x%08lX>", (unsigned long)op);
-                }
-            }
-            putchar('\n');
-        }
-        if (i + 1 < segment_headers->count)
-            putchar('\n');
-    }
-
-    free(program);
-    free(segment_headers->headers);
-    free(segment_headers);
-    free(tokens);
     free(source);
     return EXIT_SUCCESS;
 }

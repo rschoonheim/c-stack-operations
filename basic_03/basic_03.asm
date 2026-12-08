@@ -1,3 +1,6 @@
+segment .headers
+    program_entry dw 0x0000 ; offset of first instruction in .text segment
+
 segment .rodata
     var1 db 123, 0
     var2 db 254, 0
